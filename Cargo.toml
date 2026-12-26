@@ -1,0 +1,19 @@
+[package]
+name = "ncm-convertor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Deduplicate a NetEase Cloud Music folder and export it as mp3"
+repository = "https://github.com/yaoyzz/ncm-convertor"
+
+[dependencies]
+ncmc_lib = "0.3.1" # ncm decryption, from https://github.com/kingwingfly/ncmc
+lofty = "0.26"     # tags and duration
+
+[profile.release]
+lto = "fat"
+opt-level = 3
+codegen-units = 1
+strip = true
+panic = "abort"
