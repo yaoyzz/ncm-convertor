@@ -1,15 +1,39 @@
 [package]
 name = "ncm-convertor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Deduplicate a NetEase Cloud Music folder and export it as mp3"
 repository = "https://github.com/yaoyzz/ncm-convertor"
 
+[lib]
+name = "ncm_convertor"
+
+[[bin]]
+name = "ncm-convertor"
+path = "src/cli.rs"
+
+[[bin]]
+name = "ncm-convertor-gui"
+path = "src/gui.rs"
+
 [dependencies]
 ncmc_lib = "0.3.1" # ncm decryption, from https://github.com/kingwingfly/ncmc
 lofty = "0.26"     # tags and duration
+
+
+[target.'cfg(windows)'.dependencies]
+native-windows-gui = { version = "1.0.13", default-features = false, features = [
+    "file-dialog",
+    "high-dpi",
+    "notice",
+    "textbox",
+] }
+winapi = { version = "0.3", features = ["shellapi"] } # recycle bin
+
+[target.'cfg(not(windows))'.dependencies]
+trash = "5"
 
 [profile.release]
 lto = "fat"

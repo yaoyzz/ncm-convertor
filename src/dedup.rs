@@ -65,20 +65,12 @@ fn normalise(s: &str) -> String {
         .collect()
 }
 
-/// Is this a name like `song (2)`, as created for repeated downloads?
-fn is_numbered(stem: &str) -> bool {
-    stem.strip_suffix(')')
-        .and_then(|s| s.rsplit_once(" ("))
-        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Split songs into the ones to keep and `(duplicate, kept)` pairs. The best
-/// quality wins, then the cleanest file name.
+/// Split songs into the ones to keep and `(duplicate, kept)` pairs. The
+/// shortest file name wins, then the best quality.
 pub fn dedup(mut songs: Vec<Song>, exact: bool) -> (Vec<Song>, Vec<(PathBuf, PathBuf)>) {
     songs.sort_by_cached_key(|s| {
         let stem = s.path.file_stem().unwrap_or_default().to_string_lossy();
-        let numbered = is_numbered(&stem);
-        (Reverse(s.bitrate), numbered, stem.len(), s.path.clone())
+        (stem.chars().count(), Reverse(s.bitrate), s.path.clone())
     });
     let mut kept: Vec<Song> = Vec::new();
     let mut duplicates = Vec::new();
@@ -145,16 +137,12 @@ mod tests {
     }
 
     #[test]
-    fn best_quality_wins() {
-        let low = Song::new("a".into(), 1, "s", "x", 100.0, 128);
-        let high = Song::new("a (2)".into(), 2, "s", "x", 100.0, 320);
-        assert_eq!(kept(vec![low, high], false), ["a (2)"]);
-    }
-
-    #[test]
-    fn numbered_names() {
-        assert!(is_numbered("song (2)"));
-        assert!(!is_numbered("song (Live)"));
-        assert!(!is_numbered("song"));
+    fn shortest_name_wins_then_quality() {
+        let song =
+            |path: &str, hash, bitrate| Song::new(path.into(), hash, "s", "x", 100.0, bitrate);
+        let songs = vec![song("歌 (2).ncm", 1, 320), song("歌.ncm", 2, 128)];
+        assert_eq!(kept(songs, false), ["歌.ncm"]);
+        let songs = vec![song("a/s.mp3", 1, 128), song("b/s.ncm", 2, 320)];
+        assert_eq!(kept(songs, false), ["b/s.ncm"]);
     }
 }

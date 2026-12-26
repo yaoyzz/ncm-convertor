@@ -12,80 +12,33 @@ use ncmc_lib::NcmFile;
 use std::{
     collections::HashSet,
     error::Error,
-    ffi::OsString,
     fs,
     hash::{DefaultHasher, Hasher},
     io::{Cursor, ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-const USAGE: &str = "\
-Deduplicate a NetEase Cloud Music folder and export every song as mp3.
-
-Usage: ncm-convertor <SOURCE> <TARGET> [OPTIONS]
-
-  <SOURCE>     Folder to scan, including subfolders (never modified)
-  <TARGET>     Folder that receives the mp3 files
-
-Options:
-  --exact      Only treat files with identical audio as duplicates
-  --no-dedup   Export every file, duplicates included
-  --dry-run    Show what would happen without writing anything
-  -h, --help   Show this help
-  -V, --version";
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Default)]
-struct Args {
-    source: PathBuf,
-    target: PathBuf,
-    exact: bool,
-    no_dedup: bool,
-    dry_run: bool,
+pub struct Options {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// Only treat files with identical audio as duplicates.
+    pub exact: bool,
+    /// Export every file and delete nothing.
+    pub no_dedup: bool,
+    /// Do not delete duplicates from the source folder.
+    pub keep_duplicates: bool,
+    /// Change nothing.
+    pub dry_run: bool,
 }
 
-fn parse_args(argv: impl Iterator<Item = OsString>) -> Result<Option<Args>> {
-    let mut args = Args::default();
-    let mut paths = Vec::new();
-    for arg in argv {
-        match arg.to_str() {
-            Some("-h" | "--help") => {
-                println!("{USAGE}");
-                return Ok(None);
-            }
-            Some("-V" | "--version") => {
-                println!("ncm-convertor {}", env!("CARGO_PKG_VERSION"));
-                return Ok(None);
-            }
-            Some("--exact") => args.exact = true,
-            Some("--no-dedup") => args.no_dedup = true,
-            Some("--dry-run") => args.dry_run = true,
-            Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}").into()),
-            _ => paths.push(PathBuf::from(arg)),
-        }
-    }
-    let [source, target] = <[PathBuf; 2]>::try_from(paths)
-        .map_err(|_| "expected a source and a target folder (see --help)")?;
-    (args.source, args.target) = (source, target);
-    Ok(Some(args))
-}
-
-fn main() -> ExitCode {
-    match parse_args(std::env::args_os().skip(1)).and_then(|a| a.map_or(Ok(0), |a| run(&a))) {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(2)
-        }
-    }
-}
-
+/// Convert everything, reporting progress line by line to `log`.
 /// Returns the number of files that failed.
-fn run(args: &Args) -> Result<usize> {
+pub fn run(args: &Options, log: &dyn Fn(&str)) -> Result<usize> {
     if !args.source.is_dir() {
         return Err(format!("{} is not a folder", args.source.display()).into());
     }
@@ -97,7 +50,7 @@ fn run(args: &Args) -> Result<usize> {
     let mut files = Vec::new();
     scan(&args.source, &mut files)?;
     files.sort();
-    println!("Found {} ncm/mp3 files, reading...", files.len());
+    log(&format!("Found {} ncm/mp3 files, reading...", files.len()));
 
     let mut failed = 0;
     let mut songs = Vec::new();
@@ -106,7 +59,7 @@ fn run(args: &Args) -> Result<usize> {
             Ok(song) => songs.push(song),
             Err(e) => {
                 failed += 1;
-                eprintln!("FAILED {}: {e}", path.display());
+                log(&format!("FAILED {}: {e}", path.display()));
             }
         }
     }
@@ -125,35 +78,101 @@ fn run(args: &Args) -> Result<usize> {
             .to_string()
     };
     for (dropped, kept) in &duplicates {
-        println!("duplicate: {}  ->  keeping {}", show(dropped), show(kept));
+        log(&format!(
+            "duplicate: {}  ->  keeping {}",
+            show(dropped),
+            show(kept)
+        ));
     }
 
     songs.sort_by(|a, b| a.path.cmp(&b.path));
     let jobs = name_outputs(&songs, &args.target);
     let mut exported = 0;
+    let mut deleted = 0;
     if args.dry_run {
         for (from, to) in &jobs {
-            println!("would export: {}  ->  {}", show(from), to.display());
+            log(&format!(
+                "would export: {}  ->  {}",
+                show(from),
+                to.display()
+            ));
         }
     } else {
         fs::create_dir_all(&args.target)?;
-        println!("Exporting {} songs...", jobs.len());
+        let mut safe = HashSet::new();
+        log(&format!("Exporting {} songs...", jobs.len()));
         for ((from, _), result) in jobs.iter().zip(parallel(&jobs, |(f, t)| export(f, t))) {
             match result {
-                Ok(()) => exported += 1,
+                Ok(()) => {
+                    exported += 1;
+                    safe.insert(from);
+                }
                 Err(e) => {
                     failed += 1;
-                    eprintln!("FAILED {}: {e}", from.display());
+                    log(&format!("FAILED {}: {e}", from.display()));
+                }
+            }
+        }
+        // Only delete a duplicate once the file kept instead is safely exported.
+        if !args.keep_duplicates && !duplicates.is_empty() {
+            log("Moving duplicates to the recycle bin...");
+            for (dropped, _) in duplicates.iter().filter(|(_, kept)| safe.contains(kept)) {
+                match recycle(dropped) {
+                    Ok(()) => deleted += 1,
+                    Err(e) => {
+                        failed += 1;
+                        log(&format!("FAILED to delete {}: {e}", dropped.display()));
+                    }
                 }
             }
         }
     }
-    println!(
-        "Done: {} scanned, {} duplicates skipped, {exported} exported, {failed} failed",
+    log(&format!(
+        "Done: {} scanned, {} duplicates found, {deleted} deleted, {exported} exported, {failed} failed",
         files.len(),
         duplicates.len(),
-    );
+    ));
     Ok(failed)
+}
+
+/// Move a file to the recycle bin.
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::shellapi::*;
+
+    // A list of paths, each terminated by a zero, with another zero at the end.
+    let from: Vec<u16> = std::path::absolute(path)?
+        .as_os_str()
+        .encode_wide()
+        .chain([0, 0])
+        .collect();
+    // Windows only asks if the file cannot be recycled and would be lost for good.
+    let flags =
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI;
+    // SAFETY: all-zero is a valid value, and `from` outlives the call.
+    let (code, aborted) = unsafe {
+        let mut operation: SHFILEOPSTRUCTW = std::mem::zeroed();
+        operation.wFunc = FO_DELETE.into();
+        operation.pFrom = from.as_ptr();
+        operation.fFlags = flags;
+        let code = SHFileOperationW(&mut operation);
+        // The struct is packed on 32 bit, so copy the field out.
+        let aborted = operation.fAnyOperationsAborted;
+        (code, aborted)
+    };
+    if code != 0 {
+        return Err(format!("Windows error {code:#x}").into());
+    }
+    if aborted != 0 {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle(path: &Path) -> Result<()> {
+    Ok(trash::delete(path)?)
 }
 
 /// Canonical form of a path whose last components may not exist yet.
@@ -341,7 +360,10 @@ fn flac_to_mp3(ncm: &NcmFile, flac: &[u8], to: &Path) -> Result<()> {
         .map(|a| a.name.as_str())
         .collect::<Vec<_>>()
         .join("/");
-    let mut child = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // no console window
+    let mut child = command
         .args([
             "-v", "error", "-y", "-i", "pipe:0", "-map", "0:a", "-map", "0:v?",
         ])
